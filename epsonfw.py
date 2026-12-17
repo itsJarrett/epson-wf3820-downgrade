@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Read status from, and install official firmware on, Epson inkjets over USB.
+"""Read status from, and install official firmware on, Epson inkjets over Wi-Fi/LAN or USB.
 
-Linux only (uses the usblp character device, e.g. /dev/usb/lp0). No third-party
-dependencies. Tested on a WorkForce Pro WF-3820; see README.md before use.
+No third-party dependencies. Network commands (netinfo, netflash) work on macOS,
+Windows, and Linux; USB commands (info, flash) require Linux usblp (/dev/usb/lp0).
+Tested on a WorkForce Pro WF-3820; see README.md before use.
 
-    epsonfw.py info                    # firmware version + basic status (USB)
-    epsonfw.py netinfo 192.168.1.86    # firmware version over SNMP (network)
+    epsonfw.py info                        # firmware version + basic status (USB)
+    epsonfw.py netinfo 192.168.1.86        # firmware version over SNMP (network)
     epsonfw.py extract FW.exe -o FW.rcx
-    epsonfw.py flash FW.exe|FW.rcx     # enter update mode, send image, wait
+    epsonfw.py flash FW.exe|FW.rcx         # install official firmware over USB
+    epsonfw.py netflash 192.168.1.86 FW.exe  # install official firmware over HTTP
 """
 import argparse
 import fnmatch
+import hashlib
 import io
 import os
 import select
@@ -73,7 +76,10 @@ class Dot4:
             left = deadline - time.monotonic()
             if left <= 0 or not select.select([self.fd], [], [], left)[0]:
                 raise TimeoutError('printer did not answer')
-            self.rx += os.read(self.fd, 65536)
+            chunk = os.read(self.fd, 65536)
+            if not chunk:
+                raise OSError('printer disconnected')
+            self.rx += chunk
         out, self.rx = self.rx[:n], self.rx[n:]
         return out
 
@@ -88,10 +94,13 @@ class Dot4:
     def recv(self, sid):
         while not self.queues[sid]:
             psid, _, length, credit, _ = struct.unpack('>BBHBB', self._read_exact(6))
+            if length < 6:
+                raise Dot4Error(f'malformed Dot4 header: length {length} < 6')
             payload = self._read_exact(length - 6)
             if psid in self.queues:
                 self.credits[psid] += credit
-                self.queues[psid].append(payload)
+                if payload:
+                    self.queues[psid].append(payload)
         return self.queues[sid].pop(0)
 
     def _transact(self, op, body=b''):
@@ -108,6 +117,8 @@ class Dot4:
         sid = self._transact(OP_SOCKET_ID, service.encode('ascii'))[0]
         reply = self._transact(OP_OPEN, struct.pack('>BBHHHH', sid, sid, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF))
         _, _, max_out, _, credit = struct.unpack('>BBHHH', reply[:8])
+        if max_out <= 6:
+            raise Dot4Error(f'invalid max packet size {max_out} on {service}')
         self.credits[sid] = credit
         self.queues[sid] = []
         return Channel(self, sid, max_out)
@@ -135,8 +146,12 @@ class Channel:
     def __enter__(self):
         return self
 
-    def __exit__(self, *exc):
-        self.d4.close(self.sid)
+    def __exit__(self, exc_type, *_):
+        try:
+            self.d4.close(self.sid)
+        except Exception:
+            if exc_type is None:
+                raise
 
     def _need_credit(self, timeout=30.0):
         deadline = time.monotonic() + timeout
@@ -177,16 +192,22 @@ def ctrl_text(reply, prefix):
 # ---------------------------------------------------------------------------
 
 def load_rcx(path):
-    """Return (rcx bytes, header dict) from an .rcx or an Epson updater .exe."""
-    data = open(path, 'rb').read()
+    """Return (rcx bytes, body_start, header dict) from an .rcx, .efu, or Epson updater .exe."""
+    with open(path, 'rb') as f:
+        data = f.read()
     if not data.startswith(b'RCX\r\n'):
-        with zipfile.ZipFile(io.BytesIO(data)) as exe:
-            efu = next((n for n in exe.namelist() if n.lower().endswith('.efu')), None)
-            if not efu:
-                raise ValueError(f'{path}: no .efu inside; not an Epson firmware updater?')
-            with zipfile.ZipFile(io.BytesIO(exe.read(efu))) as inner:
-                rcx = next(n for n in inner.namelist() if n.lower().endswith('.rcx'))
-                data = inner.read(rcx)
+        with zipfile.ZipFile(io.BytesIO(data)) as outer:
+            names = outer.namelist()
+            rcx = next((n for n in names if n.lower().endswith('.rcx')), None)
+            if rcx:
+                data = outer.read(rcx)
+            else:
+                efu = next((n for n in names if n.lower().endswith('.efu')), None)
+                if not efu:
+                    raise ValueError(f'{path}: no .efu or .rcx inside; not an Epson firmware updater?')
+                with zipfile.ZipFile(io.BytesIO(outer.read(efu))) as inner:
+                    rcx = next(n for n in inner.namelist() if n.lower().endswith('.rcx'))
+                    data = inner.read(rcx)
     end = data.index(b'\x0c') + 1
     lines = data[:end - 1].decode('ascii').split('\r\n')
     if lines[:2] != ['RCX', 'SEIKO EPSON EpsonNet Form']:
@@ -267,7 +288,7 @@ def cmd_info(args):
         print(f'{k}: {v}')
 
 
-def snmp_ctrl(host, name, arg, community=b'public', timeout=5.0):
+def snmp_ctrl(host, name, arg, community=b'public', timeout=5.0, port=161):
     """Send an EPSON-CTRL command as an SNMPv1 GET (Epson OID 1248.1.2.2.44.1.1.2.1)."""
     def tlv(tag, body):
         n = len(body)
@@ -301,7 +322,7 @@ def snmp_ctrl(host, name, arg, community=b'public', timeout=5.0):
     msg = tlv(0x30, integer(0) + tlv(0x04, community) + pdu)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.settimeout(timeout)
-        s.sendto(msg, (host, 161))
+        s.sendto(msg, (host, port))
         data = s.recv(65535)
     body, _ = parse(data)
     i = 0
@@ -320,6 +341,176 @@ def snmp_ctrl(host, name, arg, community=b'public', timeout=5.0):
 
 def cmd_netinfo(args):
     print('firmware:', ctrl_text(snmp_ctrl(args.host, 'vi', 4), 'vi:04:'))
+
+
+# ---------------------------------------------------------------------------
+# Network HTTP firmware update (Epson /FIRMWAREUPDATE + /DOWN/FIRMWAREUPDATE/ROM1)
+# ---------------------------------------------------------------------------
+
+HTTP_BOUNDARY = b'---------------------------EPSONOP2HANAOKAGROUP1999'
+HTTP_CHECK_PATH = '/FIRMWAREUPDATE'
+HTTP_ROM1_PATH = '/DOWN/FIRMWAREUPDATE/ROM1'
+HTTP_CHUNK = 0xA000  # 40 KiB
+
+
+def _read_http_response(sock, timeout=60.0):
+    sock.settimeout(timeout)
+    buf = bytearray()
+    while b'\r\n\r\n' not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+    sep = buf.find(b'\r\n\r\n')
+    if sep == -1:
+        raise RuntimeError(f'incomplete HTTP response: {bytes(buf)!r}')
+    lines = bytes(buf[:sep]).decode('latin-1').split('\r\n')
+    parts = lines[0].split(' ', 2)
+    if len(parts) < 2 or not parts[0].startswith('HTTP/'):
+        raise RuntimeError(f'malformed HTTP status line: {lines[0]!r}')
+    headers = {}
+    for line in lines[1:]:
+        if ':' in line:
+            k, v = line.split(':', 1)
+            headers[k.strip().lower()] = v.strip()
+    body = bytearray(buf[sep + 4:])
+    if 'content-length' in headers:
+        want = int(headers['content-length'])
+        while len(body) < want:
+            chunk = sock.recv(min(4096, want - len(body)))
+            if not chunk:
+                break
+            body.extend(chunk)
+    return int(parts[1]), lines[0], headers, bytes(body)
+
+
+def http_connect_update(host, port=80, timeout=10.0):
+    """Enter HTTP update staging mode (GET /FIRMWAREUPDATE)."""
+    req = (
+        f'GET {HTTP_CHECK_PATH} HTTP/1.1\r\n'
+        f'Accept: */*\r\n'
+        f'Connection: Keep-Alive\r\n\r\n'
+    ).encode('ascii')
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.sendall(req)
+        return _read_http_response(sock, timeout=timeout)
+
+
+def http_send_firmware(host, body, port=80, progress=None, timeout=600.0):
+    """Upload the raw RCX firmware body via POST /DOWN/FIRMWAREUPDATE/ROM1."""
+    prefix = (
+        HTTP_BOUNDARY + b'\r\n'
+        + b'Content-Disposition: form-data; name="fname"; filename="DUMMY.DAT"\r\n'
+        + b'Content-Type: application/octet-stream\r\n\r\n'
+    )
+    suffix = b'\r\n' + HTTP_BOUNDARY + b'--\r\n'
+    header = (
+        f'POST {HTTP_ROM1_PATH} HTTP/1.1\r\n'
+        f'Accept: */*\r\n'
+        f'Content-Type: multipart/form-data; boundary={HTTP_BOUNDARY.decode("ascii")}\r\n'
+        f'Content-Length: {len(prefix) + len(body) + len(suffix)}\r\n'
+        f'Connection: Keep-Alive\r\n\r\n'
+    ).encode('ascii')
+    view = memoryview(body)
+    tx_sha = hashlib.sha256()
+    sent = 0
+    with socket.create_connection((host, port), timeout=30.0) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(header)
+        sock.sendall(prefix)
+        while sent < len(view):
+            part = view[sent:sent + HTTP_CHUNK]
+            sock.sendall(part)
+            tx_sha.update(part)
+            sent += len(part)
+            if progress:
+                progress(sent, len(view))
+        sock.sendall(suffix)
+        code, line, headers, resp_body = _read_http_response(sock, timeout=timeout)
+    return code, line, headers, resp_body, sent, tx_sha.hexdigest()
+
+
+def wait_for_net_printer(host, previous, snmp_port=161, timeout=1200, poll_interval=3.0, wait_offline=180.0):
+    """Wait for the printer to go offline during flash write and return over SNMP."""
+    deadline = time.monotonic() + timeout
+    offline_deadline = min(deadline, time.monotonic() + wait_offline)
+    saw_offline = False
+    while time.monotonic() < offline_deadline:
+        try:
+            ver = ctrl_text(snmp_ctrl(host, 'vi', 4, timeout=2.0, port=snmp_port), 'vi:04:')
+            if ver == 'BUSY':
+                saw_offline = True
+                break
+            if ver != previous:
+                return ver
+        except (OSError, TimeoutError, Dot4Error):
+            saw_offline = True
+            break
+        time.sleep(poll_interval)
+    if saw_offline:
+        print('printer is writing the firmware and will restart by itself; do not power it off', flush=True)
+    while time.monotonic() < deadline:
+        try:
+            ver = ctrl_text(snmp_ctrl(host, 'vi', 4, timeout=2.0, port=snmp_port), 'vi:04:')
+            if ver and ver != 'BUSY':
+                return ver
+        except (OSError, TimeoutError, Dot4Error):
+            pass
+        time.sleep(poll_interval)
+    raise TimeoutError('printer did not come back on the network; check its screen')
+
+
+def cmd_netflash(args):
+    data, body_start, sections = load_rcx(args.image)
+    body = memoryview(data)[body_start:]
+    body_sha = hashlib.sha256(body).hexdigest()
+    target = sections['D']['3']
+    model_mask = sections.get('A', {}).get('16', '')
+    snmp_port = getattr(args, 'snmp_port', 161)
+
+    current = ctrl_text(snmp_ctrl(args.host, 'vi', 4, port=snmp_port), 'vi:04:')
+    print(f'printer firmware: {current}')
+    print(f'image firmware:   {target} (model mask {model_mask})')
+    print(f'payload size:     {len(body)} bytes (sha256 {body_sha})')
+    if model_mask and not fnmatch.fnmatchcase(current, model_mask):
+        sys.exit('image does not match this printer model; refusing')
+    if current == target:
+        print('warning: printer is already running this version (write will no-op)')
+    if args.dry_run:
+        with socket.create_connection((args.host, args.port), timeout=5.0):
+            pass
+        print('dry-run passed: SNMP version, model mask, and HTTP port verified; printer not modified')
+        return
+    if not args.yes and input('Type "flash" to continue: ').strip() != 'flash':
+        sys.exit('aborted')
+
+    if not args.skip_connect:
+        connect_deadline = time.monotonic() + 45.0
+        while True:
+            code, line, _, _ = http_connect_update(args.host, port=args.port)
+            if 200 <= code < 300:
+                break
+            if time.monotonic() >= connect_deadline:
+                sys.exit(f'printer refused HTTP update mode ({HTTP_CHECK_PATH}): {line}')
+            print(f'{HTTP_CHECK_PATH} returned {line}; retrying in 2s...', flush=True)
+            time.sleep(2.0)
+
+    print('printer is in update mode ("Preparing for firmware update"); sending image', flush=True)
+    started, shown = time.monotonic(), [0]
+
+    def progress(done, total):
+        pct = done * 100 // total
+        if pct >= shown[0] + 5 or done == total:
+            shown[0] = pct
+            print(f'  {pct:3d}%  {done / 1e6:5.1f} MB  {time.monotonic() - started:4.0f}s', flush=True)
+
+    code, line, _, _, sent, tx_sha = http_send_firmware(args.host, body, port=args.port, progress=progress)
+    if sent != len(body) or tx_sha != body_sha:
+        sys.exit('internal upload verification mismatch')
+    if not (200 <= code < 300):
+        sys.exit(f'printer did not accept the image: {line}')
+    print(f'image accepted ({line})', flush=True)
+    print(f'firmware now: {wait_for_net_printer(args.host, current, snmp_port=snmp_port, timeout=args.timeout)}')
 
 
 def cmd_extract(args):
@@ -403,12 +594,21 @@ def main():
     p.add_argument('updater')
     p.add_argument('-o', '--output', required=True)
     p.set_defaults(func=cmd_extract)
-    p = sub.add_parser('flash', help='install an official .rcx/.exe image over USB')
+    p = sub.add_parser('flash', help='install an official .rcx/.efu/.exe image over USB')
     p.add_argument('image')
     p.add_argument('--device', default='/dev/usb/lp0')
     p.add_argument('--timeout', type=float, default=1200, help='seconds to wait for the restart')
     p.add_argument('--yes', action='store_true', help='skip the confirmation prompt')
     p.set_defaults(func=cmd_flash)
+    p = sub.add_parser('netflash', help='install an official .rcx/.efu/.exe image over Wi-Fi/LAN HTTP')
+    p.add_argument('host')
+    p.add_argument('image')
+    p.add_argument('--port', type=int, default=80, help='printer HTTP port (default 80)')
+    p.add_argument('--dry-run', action='store_true', help='verify SNMP, model mask, and port without entering update mode')
+    p.add_argument('--skip-connect', action='store_true', help='skip GET /FIRMWAREUPDATE if already in update mode')
+    p.add_argument('--timeout', type=float, default=1200, help='seconds to wait for the restart')
+    p.add_argument('--yes', action='store_true', help='skip the confirmation prompt')
+    p.set_defaults(func=cmd_netflash)
     args = ap.parse_args()
     args.func(args)
 
